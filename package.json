@@ -1,0 +1,21 @@
+{
+  "name": "saiq-smart-attendance-iq",
+  "version": "1.0.0",
+  "description": "SAIQ — Smart Attendance IQ: Full-Stack Student Attendance Intelligence Platform",
+  "scripts": {
+    "server": "cd server && npm start",
+    "server:dev": "cd server && npm run dev",
+    "client": "cd client && npm run dev",
+    "build": "cd client && npm run build",
+    "seed": "cd server && npm run seed"
+  },
+  "keywords": [
+    "attendance",
+    "intelligence",
+    "qr-code",
+    "higher-education",
+    "analytics"
+  ],
+  "author": "Google Antigravity Architecture Team",
+  "license": "ISC"
+}
