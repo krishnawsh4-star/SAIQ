@@ -1,9 +1,12 @@
-const ParentStudentLink = require('../models/ParentStudentLink');
-const StudentProfile = require('../models/StudentProfile');
-const AttendanceRecord = require('../models/AttendanceRecord');
-const Notification = require('../models/Notification');
-const LeaveApplication = require('../models/LeaveApplication');
-const AcademicScore = require('../models/AcademicScore');
+const { query } = require('../config/pg');
+const {
+  mapAttendanceRecord,
+  mapNotification,
+  mapStudentProfile,
+  fetchUsersMap,
+  fetchClassesMap,
+  fetchSubjectsMap,
+} = require('../services/pgHelpers');
 const { getStudentAttendanceIntelligence } = require('../services/intelligenceService');
 const { createNotification } = require('../services/notificationService');
 
@@ -12,28 +15,42 @@ const { createNotification } = require('../services/notificationService');
 // @access  Parent
 const getLinkedChildren = async (req, res) => {
   try {
-    const links = await ParentStudentLink.find({ parent: req.user._id })
-      .populate('student', 'name email phone avatar');
+    const { rows: links } = await query(
+      'SELECT * FROM parent_student_links WHERE parent_id = $1',
+      [req.user._id]
+    );
+    const studentIds = links.map((l) => l.student_id);
+    if (studentIds.length === 0) {
+      return res.json({ success: true, count: 0, children: [] });
+    }
+
+    const [studentsMap, profRes] = await Promise.all([
+      fetchUsersMap(studentIds),
+      query('SELECT * FROM student_profiles WHERE user_id = ANY($1::text[])', [studentIds]),
+    ]);
+    const classMap = await fetchClassesMap(profRes.rows.map((p) => p.class_id));
+    const profByUser = new Map(
+      profRes.rows.map((p) => [p.user_id, mapStudentProfile(p, { classMap })])
+    );
 
     const childrenData = await Promise.all(
       links.map(async (link) => {
-        const studentUser = link.student;
-        const profile = await StudentProfile.findOne({ user: studentUser._id })
-          .populate('classId', 'name code semester department');
+        const studentUser = studentsMap.get(link.student_id);
+        if (!studentUser) return null;
+        const profile = profByUser.get(link.student_id);
+        const intelligence = await getStudentAttendanceIntelligence(link.student_id);
 
-        const intelligence = await getStudentAttendanceIntelligence(studentUser._id);
-
-        // Recent 3 absences
-        const recentAbsences = await AttendanceRecord.find({
-          student: studentUser._id,
-          status: 'absent',
-        })
-          .populate('subject', 'name code')
-          .sort({ date: -1 })
-          .limit(3);
+        const { rows: absRows } = await query(
+          `SELECT * FROM attendance_records
+           WHERE student_id = $1 AND status = 'absent'
+           ORDER BY date DESC LIMIT 3`,
+          [link.student_id]
+        );
+        const subjectMap = await fetchSubjectsMap(absRows.map((r) => r.subject_id));
+        const recentAbsences = absRows.map((r) => mapAttendanceRecord(r, { subjectMap }));
 
         return {
-          linkId: link._id,
+          linkId: link.id,
           studentId: studentUser._id,
           name: studentUser.name,
           email: studentUser.email,
@@ -54,32 +71,38 @@ const getLinkedChildren = async (req, res) => {
       })
     );
 
-    res.json({ success: true, count: childrenData.length, children: childrenData });
+    const filtered = childrenData.filter(Boolean);
+    res.json({ success: true, count: filtered.length, children: filtered });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// @desc    Get parent notifications and alert history (Correction #3)
+// @desc    Get parent notifications and alert history
 // @route   GET /api/parent/notifications
 // @access  Parent
 const getParentNotifications = async (req, res) => {
   try {
-    const { channel } = req.query; // 'in_app', 'sms_simulated', or all
-    const query = { recipient: req.user._id };
+    const { channel } = req.query;
+    const params = [req.user._id];
+    let sql = 'SELECT * FROM notifications WHERE recipient_id = $1';
     if (channel) {
-      query.channel = channel;
+      params.push(channel);
+      sql += ` AND channel = $${params.length}`;
     }
+    sql += ' ORDER BY created_at DESC LIMIT 100';
 
-    const notifications = await Notification.find(query)
-      .sort({ createdAt: -1 })
-      .limit(100);
+    const [notifRes, countRes] = await Promise.all([
+      query(sql, params),
+      query(
+        `SELECT COUNT(*)::int AS cnt FROM notifications
+         WHERE recipient_id = $1 AND requires_acknowledgement = TRUE AND acknowledged = FALSE`,
+        [req.user._id]
+      ),
+    ]);
 
-    const unacknowledgedCount = await Notification.countDocuments({
-      recipient: req.user._id,
-      requiresAcknowledgement: true,
-      acknowledged: false,
-    });
+    const notifications = notifRes.rows.map(mapNotification);
+    const unacknowledgedCount = countRes.rows[0]?.cnt || 0;
 
     res.json({
       success: true,
@@ -92,32 +115,33 @@ const getParentNotifications = async (req, res) => {
   }
 };
 
-// @desc    Parent acknowledges critical attendance alert (Correction #3)
+// @desc    Parent acknowledges critical attendance alert
 // @route   POST /api/parent/notifications/:id/acknowledge
 // @access  Parent
 const acknowledgeAlert = async (req, res) => {
   try {
     const { note } = req.body;
-    const notification = await Notification.findOne({
-      _id: req.params.id,
-      recipient: req.user._id,
-    });
+    const { rows } = await query(
+      `UPDATE notifications SET
+        acknowledged = TRUE,
+        acknowledged_at = NOW(),
+        acknowledged_by_id = $1,
+        acknowledgement_note = $2,
+        is_read = TRUE,
+        updated_at = NOW()
+       WHERE id = $3 AND recipient_id = $1
+       RETURNING *`,
+      [req.user._id, note || 'Acknowledged by parent.', req.params.id]
+    );
 
-    if (!notification) {
+    if (rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Notification not found.' });
     }
-
-    notification.acknowledged = true;
-    notification.acknowledgedAt = new Date();
-    notification.acknowledgedBy = req.user._id;
-    notification.acknowledgementNote = note || 'Acknowledged by parent.';
-    notification.isRead = true;
-    await notification.save();
 
     res.json({
       success: true,
       message: 'Alert successfully acknowledged and logged for institutional records.',
-      notification,
+      notification: mapNotification(rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -131,22 +155,26 @@ const contactCollege = async (req, res) => {
   try {
     const { studentId, subject, message, urgency } = req.body;
 
-    // Verify parent is linked to this student
-    const link = await ParentStudentLink.findOne({
-      parent: req.user._id,
-      student: studentId,
-    }).populate('student', 'name');
+    const { rows: linkRows } = await query(
+      'SELECT * FROM parent_student_links WHERE parent_id = $1 AND student_id = $2 LIMIT 1',
+      [req.user._id, studentId]
+    );
 
-    if (!link) {
-      return res.status(403).json({ success: false, message: 'Unauthorized: Student is not linked to your account.' });
+    if (linkRows.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: 'Unauthorized: Student is not linked to your account.',
+      });
     }
 
-    // In a real system, routes to mentor/coordinator. We create a confirmation notification.
+    const studentsMap = await fetchUsersMap([studentId]);
+    const studentName = studentsMap.get(studentId)?.name || 'your child';
+
     await createNotification({
       recipientId: req.user._id,
       type: 'parent_inquiry',
       title: `Inquiry Dispatched: ${subject}`,
-      message: `Your message regarding ${link.student.name} has been transmitted to the Academic Coordinator office. Reference urgency: ${urgency || 'Normal'}.`,
+      message: `Your message regarding ${studentName} has been transmitted to the Academic Coordinator office. Reference urgency: ${urgency || 'Normal'}.`,
       data: { studentId, subject, message },
       channel: 'in_app',
     });

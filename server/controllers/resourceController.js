@@ -1,7 +1,9 @@
-const Resource = require('../models/Resource');
-const Subject = require('../models/Subject');
-const Class = require('../models/Class');
-const { createNotification } = require('../services/notificationService');
+const { query } = require('../config/pg');
+const {
+  mapResource,
+  fetchSubjectsMap,
+  fetchUsersMap,
+} = require('../services/pgHelpers');
 
 // @desc    Upload new resource / note
 // @route   POST /api/resources
@@ -14,7 +16,9 @@ const uploadResource = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Title and Subject are required.' });
     }
 
-    const fileUrl = req.file ? `/uploads/${req.file.filename}` : req.body.fileUrl || '/uploads/sample_lecture_notes.pdf';
+    const fileUrl = req.file
+      ? `/uploads/${req.file.filename}`
+      : req.body.fileUrl || '/uploads/sample_lecture_notes.pdf';
     const fileName = req.file ? req.file.originalname : req.body.fileName || 'Lecture_Notes.pdf';
     const fileSize = req.file ? `${(req.file.size / (1024 * 1024)).toFixed(1)} MB` : '1.8 MB';
 
@@ -22,25 +26,47 @@ const uploadResource = async (req, res) => {
     if (fileName.endsWith('.docx') || fileName.endsWith('.doc')) fileType = 'doc';
     else if (fileName.endsWith('.pptx') || fileName.endsWith('.ppt')) fileType = 'slides';
 
-    const resource = await Resource.create({
-      title,
-      description: description || '',
-      subject: subjectId,
-      classId: classId || (await Subject.findById(subjectId))?.classId,
-      uploadedBy: req.user._id,
-      fileUrl,
-      fileName,
-      fileType,
-      fileSize,
-      classSessionDate: classSessionDate ? new Date(classSessionDate) : new Date(),
-      lectureTopic: lectureTopic || 'Course Notes',
-      tags: tags ? (Array.isArray(tags) ? tags : tags.split(',').map((t) => t.trim())) : ['Notes', 'Unit Lecture'],
-    });
+    let resolvedClassId = classId;
+    if (!resolvedClassId) {
+      const { rows: subRows } = await query('SELECT class_id FROM subjects WHERE id = $1 LIMIT 1', [
+        subjectId,
+      ]);
+      resolvedClassId = subRows[0]?.class_id;
+    }
+
+    const parsedTags = tags
+      ? Array.isArray(tags)
+        ? tags
+        : tags.split(',').map((t) => t.trim())
+      : ['Notes', 'Unit Lecture'];
+
+    const { rows } = await query(
+      `INSERT INTO resources (
+        title, description, subject_id, class_id, uploaded_by_id,
+        file_url, file_name, file_type, file_size, class_session_date,
+        lecture_topic, tags
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::text[])
+      RETURNING *`,
+      [
+        title,
+        description || '',
+        subjectId,
+        resolvedClassId,
+        req.user._id,
+        fileUrl,
+        fileName,
+        fileType,
+        fileSize,
+        classSessionDate ? new Date(classSessionDate) : new Date(),
+        lectureTopic || 'Course Notes',
+        parsedTags,
+      ]
+    );
 
     res.status(201).json({
       success: true,
       message: 'Resource uploaded successfully.',
-      resource,
+      resource: mapResource(rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -53,23 +79,37 @@ const uploadResource = async (req, res) => {
 const getResources = async (req, res) => {
   try {
     const { subjectId, classId, search } = req.query;
-    const query = {};
+    const conditions = [];
+    const params = [];
 
-    if (subjectId) query.subject = subjectId;
-    if (classId) query.classId = classId;
+    if (subjectId) {
+      params.push(subjectId);
+      conditions.push(`subject_id = $${params.length}`);
+    }
+    if (classId) {
+      params.push(classId);
+      conditions.push(`class_id = $${params.length}`);
+    }
     if (search) {
-      query.$or = [
-        { title: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } },
-        { lectureTopic: { $regex: search, $options: 'i' } },
-      ];
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(title ILIKE $${idx} OR description ILIKE $${idx} OR lecture_topic ILIKE $${idx})`
+      );
     }
 
-    const resources = await Resource.find(query)
-      .populate('subject', 'name code')
-      .populate('uploadedBy', 'name role')
-      .sort({ classSessionDate: -1, createdAt: -1 });
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const { rows } = await query(
+      `SELECT * FROM resources ${where} ORDER BY class_session_date DESC, created_at DESC`,
+      params
+    );
 
+    const [subjectMap, userMap] = await Promise.all([
+      fetchSubjectsMap(rows.map((r) => r.subject_id)),
+      fetchUsersMap(rows.map((r) => r.uploaded_by_id)),
+    ]);
+
+    const resources = rows.map((r) => mapResource(r, { subjectMap, userMap }));
     res.json({ success: true, count: resources.length, resources });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -81,14 +121,18 @@ const getResources = async (req, res) => {
 // @access  Authenticated
 const downloadResource = async (req, res) => {
   try {
-    const resource = await Resource.findById(req.params.id);
-    if (!resource) {
+    const { rows } = await query(
+      `UPDATE resources
+       SET download_count = download_count + 1, updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [req.params.id]
+    );
+    if (rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Resource not found.' });
     }
 
-    resource.downloadCount += 1;
-    await resource.save();
-
+    const resource = mapResource(rows[0]);
     res.json({
       success: true,
       fileUrl: resource.fileUrl,

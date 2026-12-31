@@ -1,11 +1,19 @@
-const AttendanceSession = require('../models/AttendanceSession');
-const AttendanceRecord = require('../models/AttendanceRecord');
-const AttendanceAuditLog = require('../models/AttendanceAuditLog');
-const StudentProfile = require('../models/StudentProfile');
-const Subject = require('../models/Subject');
-const Class = require('../models/Class');
-const SystemSettings = require('../models/SystemSettings');
-const { rotateSessionQR, validateAttendanceSubmission, generateSessionToken, generateQRCodeDataURL } = require('../services/qrService');
+const { query } = require('../config/pg');
+const {
+  mapAttendanceSession,
+  mapAttendanceRecord,
+  mapAuditLog,
+  fetchSubjectsMap,
+  fetchClassesMap,
+  fetchUsersMap,
+  fetchSessionsMap,
+} = require('../services/pgHelpers');
+const {
+  rotateSessionQR,
+  validateAttendanceSubmission,
+  generateSessionToken,
+  generateQRCodeDataURL,
+} = require('../services/qrService');
 const { triggerParentAbsenceOrShortageAlert } = require('../services/notificationService');
 
 // @desc    Teacher starts an attendance session with dynamic QR
@@ -19,28 +27,36 @@ const createSession = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Class and Subject are required.' });
     }
 
-    // Verify subject belongs to class and teacher
-    const subject = await Subject.findById(subjectId);
+    const { rows: subjectRows } = await query('SELECT * FROM subjects WHERE id = $1 LIMIT 1', [
+      subjectId,
+    ]);
+    const subject = subjectRows[0];
     if (!subject) {
       return res.status(404).json({ success: false, message: 'Subject not found.' });
     }
 
-    // Generate random 6-character alphanumeric session PIN
     const sessionCode = Math.random().toString(36).substring(2, 8).toUpperCase();
     const token = generateSessionToken(sessionCode);
-    const expiry = new Date(Date.now() + 25 * 1000); // 25s rotation
+    const expiry = new Date(Date.now() + 25 * 1000);
 
-    const session = await AttendanceSession.create({
-      sessionCode,
-      subject: subjectId,
-      classId,
-      teacher: req.user._id,
-      lectureTopic: lectureTopic || 'Classroom Lecture',
-      room: room || 'Hall 101',
-      qrSecretToken: token,
-      qrExpiryTimestamp: expiry,
-      status: 'active',
-    });
+    const { rows: sessionRows } = await query(
+      `INSERT INTO attendance_sessions (
+        session_code, subject_id, class_id, teacher_id, lecture_topic,
+        room, qr_secret_token, qr_expiry_timestamp, status
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active')
+      RETURNING *`,
+      [
+        sessionCode,
+        subjectId,
+        classId,
+        req.user._id,
+        lectureTopic || 'Classroom Lecture',
+        room || 'Hall 101',
+        token,
+        expiry,
+      ]
+    );
+    const session = mapAttendanceSession(sessionRows[0]);
 
     const qrPayload = JSON.stringify({
       sid: session._id,
@@ -64,7 +80,8 @@ const createSession = async (req, res) => {
         qrDataUrl,
         expiresAt: expiry,
         rotationInterval: 20,
-        antiProxyDisclaimer: 'Notice: Dynamic QR codes validate active session participation and temporal freshness. Faculty spot checks remain the definitive attendance authority.',
+        antiProxyDisclaimer:
+          'Notice: Dynamic QR codes validate active session participation and temporal freshness. Faculty spot checks remain the definitive attendance authority.',
       },
     });
   } catch (error) {
@@ -89,50 +106,47 @@ const getSessionQR = async (req, res) => {
 // @access  Teacher, Admin
 const closeSession = async (req, res) => {
   try {
-    const session = await AttendanceSession.findById(req.params.id);
-    if (!session) {
+    const { rows: sessionRows } = await query(
+      `UPDATE attendance_sessions
+       SET status = 'closed', end_time = NOW(), updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [req.params.id]
+    );
+    if (sessionRows.length === 0) {
       return res.status(404).json({ success: false, message: 'Session not found.' });
     }
+    const session = mapAttendanceSession(sessionRows[0]);
 
-    session.status = 'closed';
-    session.endTime = new Date();
-    await session.save();
+    const [enrolledRes, attendedRes, subjectRes] = await Promise.all([
+      query('SELECT user_id FROM student_profiles WHERE class_id = $1', [session.classId]),
+      query('SELECT student_id FROM attendance_records WHERE session_id = $1', [session._id]),
+      query('SELECT name FROM subjects WHERE id = $1 LIMIT 1', [session.subject]),
+    ]);
 
-    // Mark remaining students in the class who did not attend as 'absent'
-    const enrolledStudents = await StudentProfile.find({ classId: session.classId }).populate('user');
-    const attendedRecords = await AttendanceRecord.find({ session: session._id });
-    const attendedUserIds = new Set(attendedRecords.map((r) => r.student.toString()));
+    const attendedSet = new Set(attendedRes.rows.map((r) => r.student_id));
+    const subjectName = subjectRes.rows[0]?.name || 'Class';
 
-    const absentToInsert = [];
-    for (const sp of enrolledStudents) {
-      if (!attendedUserIds.has(sp.user._id.toString())) {
-        absentToInsert.push({
-          session: session._id,
-          student: sp.user._id,
-          subject: session.subject,
-          classId: session.classId,
-          date: session.date,
-          status: 'absent',
-          verificationMethod: 'manual_roster',
-          markedAt: new Date(),
-        });
+    for (const sp of enrolledRes.rows) {
+      if (!attendedSet.has(sp.user_id)) {
+        await query(
+          `INSERT INTO attendance_records (
+            session_id, student_id, subject_id, class_id, date, status,
+            verification_method, marked_at
+          ) VALUES ($1,$2,$3,$4,$5,'absent','manual_roster',NOW())
+          ON CONFLICT (session_id, student_id) DO NOTHING`,
+          [session._id, sp.user_id, session.subject, session.classId, session.date]
+        );
 
-        // Trigger parent absence alert
-        const subjectDoc = await Subject.findById(session.subject);
         triggerParentAbsenceOrShortageAlert({
-          studentId: sp.user._id,
-          subjectName: subjectDoc ? subjectDoc.name : 'Class',
+          studentId: sp.user_id,
+          subjectName,
           date: session.date,
           isShortage: false,
         }).catch((err) => console.error('Parent alert trigger error:', err));
       }
     }
 
-    if (absentToInsert.length > 0) {
-      await AttendanceRecord.insertMany(absentToInsert, { ordered: false }).catch(() => {});
-    }
-
-    // Emit Socket.IO event if io is attached
     const io = req.app.get('io');
     if (io) {
       io.to(`session_${session._id}`).emit('session_closed', { sessionId: session._id });
@@ -156,62 +170,66 @@ const submitAttendance = async (req, res) => {
     const { sessionId, token, pin } = req.body;
     const studentUser = req.user;
 
-    // Check student profile and class membership
-    const profile = await StudentProfile.findOne({ user: studentUser._id });
+    const { rows: profRows } = await query(
+      'SELECT class_id, roll_number FROM student_profiles WHERE user_id = $1 LIMIT 1',
+      [studentUser._id]
+    );
+    const profile = profRows[0];
     if (!profile) {
       return res.status(400).json({ success: false, message: 'Student profile not found.' });
     }
 
-    // Validate submission freshness and token/pin match
-    const validation = await validateAttendanceSubmission(sessionId, token, pin, studentUser);
+    const validation = await validateAttendanceSubmission(sessionId, token, pin);
     if (!validation.valid) {
       return res.status(400).json({ success: false, message: validation.message });
     }
 
     const session = validation.session;
 
-    // Validate that student belongs to this session's class
-    if (profile.classId.toString() !== session.classId._id.toString()) {
+    if (profile.class_id !== session.classId._id) {
       return res.status(403).json({
         success: false,
         message: 'You are not enrolled in the class for which this attendance session is active.',
       });
     }
 
-    // Prevent duplicate attendance: Check if record already exists
-    const existingRecord = await AttendanceRecord.findOne({
-      session: session._id,
-      student: studentUser._id,
-    });
-
-    if (existingRecord) {
+    const { rows: existingRows } = await query(
+      'SELECT id, marked_at FROM attendance_records WHERE session_id = $1 AND student_id = $2 LIMIT 1',
+      [session._id, studentUser._id]
+    );
+    if (existingRows.length > 0) {
       return res.status(409).json({
         success: false,
         message: 'Your attendance for this session has already been recorded.',
-        markedAt: existingRecord.markedAt,
+        markedAt: existingRows[0].marked_at,
       });
     }
 
-    // Record attendance
-    const record = await AttendanceRecord.create({
-      session: session._id,
-      student: studentUser._id,
-      subject: session.subject._id,
-      classId: session.classId._id,
-      date: session.date,
-      status: 'present',
-      verificationMethod: token ? 'dynamic_qr' : 'session_pin',
-      markedAt: new Date(),
-    });
+    const method = token ? 'dynamic_qr' : 'session_pin';
+    const { rows: inserted } = await query(
+      `INSERT INTO attendance_records (
+        session_id, student_id, subject_id, class_id, date, status,
+        verification_method, marked_at
+      ) VALUES ($1,$2,$3,$4,$5,'present',$6,NOW())
+      RETURNING *`,
+      [
+        session._id,
+        studentUser._id,
+        session.subject._id,
+        session.classId._id,
+        session.date,
+        method,
+      ]
+    );
+    const record = mapAttendanceRecord(inserted[0]);
 
-    // Notify teacher in real-time via Socket.IO
     const io = req.app.get('io');
     if (io) {
       io.to(`session_${session._id}`).emit('student_attended', {
         recordId: record._id,
         studentId: studentUser._id,
         studentName: studentUser.name,
-        rollNumber: profile.rollNumber,
+        rollNumber: profile.roll_number,
         markedAt: record.markedAt,
         method: record.verificationMethod,
       });
@@ -229,7 +247,7 @@ const submitAttendance = async (req, res) => {
       },
     });
   } catch (error) {
-    if (error.code === 11000) {
+    if (error.code === '23505') {
       return res.status(409).json({
         success: false,
         message: 'Duplicate submission: Attendance has already been logged for this session.',
@@ -246,38 +264,42 @@ const markRosterAttendance = async (req, res) => {
   try {
     const { sessionId, studentId, status, remarks } = req.body;
 
-    const session = await AttendanceSession.findById(sessionId);
-    if (!session) {
+    const { rows: sessionRows } = await query(
+      'SELECT * FROM attendance_sessions WHERE id = $1 LIMIT 1',
+      [sessionId]
+    );
+    const rawSession = sessionRows[0];
+    if (!rawSession) {
       return res.status(404).json({ success: false, message: 'Session not found.' });
     }
 
-    let record = await AttendanceRecord.findOne({
-      session: session._id,
-      student: studentId,
-    });
+    const { rows } = await query(
+      `INSERT INTO attendance_records (
+        session_id, student_id, subject_id, class_id, date, status,
+        verification_method, remarks, marked_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,'manual_roster',$7,NOW())
+      ON CONFLICT (session_id, student_id)
+      DO UPDATE SET
+        status = EXCLUDED.status,
+        verification_method = 'manual_roster',
+        remarks = CASE WHEN EXCLUDED.remarks <> '' THEN EXCLUDED.remarks ELSE attendance_records.remarks END,
+        updated_at = NOW()
+      RETURNING *`,
+      [
+        rawSession.id,
+        studentId,
+        rawSession.subject_id,
+        rawSession.class_id,
+        rawSession.date,
+        status || 'present',
+        remarks || '',
+      ]
+    );
+    const record = mapAttendanceRecord(rows[0]);
 
-    if (record) {
-      record.status = status;
-      record.verificationMethod = 'manual_roster';
-      if (remarks) record.remarks = remarks;
-      await record.save();
-    } else {
-      record = await AttendanceRecord.create({
-        session: session._id,
-        student: studentId,
-        subject: session.subject,
-        classId: session.classId,
-        date: session.date,
-        status: status || 'present',
-        verificationMethod: 'manual_roster',
-        remarks: remarks || '',
-      });
-    }
-
-    // Emit live update
     const io = req.app.get('io');
     if (io) {
-      io.to(`session_${session._id}`).emit('roster_updated', {
+      io.to(`session_${rawSession.id}`).emit('roster_updated', {
         studentId,
         status: record.status,
       });
@@ -289,7 +311,7 @@ const markRosterAttendance = async (req, res) => {
   }
 };
 
-// @desc    Admin/Teacher corrects a past attendance record with mandatory Audit Trail (Correction #6)
+// @desc    Admin/Teacher corrects a past attendance record with mandatory Audit Trail
 // @route   PUT /api/attendance/record/:id/correct
 // @access  Admin, Teacher
 const correctAttendanceRecord = async (req, res) => {
@@ -303,37 +325,54 @@ const correctAttendanceRecord = async (req, res) => {
       });
     }
 
-    const record = await AttendanceRecord.findById(req.params.id)
-      .populate('student', 'name email')
-      .populate('subject', 'name code');
-
-    if (!record) {
+    const { rows: existingRows } = await query(
+      'SELECT * FROM attendance_records WHERE id = $1 LIMIT 1',
+      [req.params.id]
+    );
+    const current = existingRows[0];
+    if (!current) {
       return res.status(404).json({ success: false, message: 'Attendance record not found.' });
     }
 
-    const previousStatus = record.status;
-    record.status = newStatus;
-    record.verificationMethod = 'admin_correction';
-    record.remarks = `Corrected by ${req.user.name}: ${reason}`;
-    await record.save();
+    const previousStatus = current.status;
+    const remarks = `Corrected by ${req.user.name}: ${reason}`;
 
-    // Create persistent Audit Log entry
-    const auditLog = await AttendanceAuditLog.create({
-      recordId: record._id,
-      student: record.student._id,
-      subject: record.subject._id,
-      date: record.date,
-      previousStatus,
-      newStatus,
-      changedBy: req.user._id,
-      reason,
-    });
+    const [updatedRes, auditRes] = await Promise.all([
+      query(
+        `UPDATE attendance_records
+         SET status = $1, verification_method = 'admin_correction', remarks = $2, updated_at = NOW()
+         WHERE id = $3
+         RETURNING *`,
+        [newStatus, remarks, current.id]
+      ),
+      query(
+        `INSERT INTO attendance_audit_logs (
+          record_id, student_id, subject_id, date, previous_status, new_status, changed_by_id, reason
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        RETURNING *`,
+        [
+          current.id,
+          current.student_id,
+          current.subject_id,
+          current.date,
+          previousStatus,
+          newStatus,
+          req.user._id,
+          reason,
+        ]
+      ),
+    ]);
+
+    const [studentMap, subjectMap] = await Promise.all([
+      fetchUsersMap([current.student_id]),
+      fetchSubjectsMap([current.subject_id]),
+    ]);
 
     res.json({
       success: true,
       message: 'Attendance record updated and audit trail logged.',
-      record,
-      auditLog,
+      record: mapAttendanceRecord(updatedRes.rows[0], { studentMap, subjectMap }),
+      auditLog: mapAuditLog(auditRes.rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -345,36 +384,41 @@ const correctAttendanceRecord = async (req, res) => {
 // @access  Teacher, Admin
 const getSessionAttendees = async (req, res) => {
   try {
-    const session = await AttendanceSession.findById(req.params.id)
-      .populate('subject', 'name code')
-      .populate('classId', 'name code');
-
-    if (!session) {
+    const { rows: sessionRows } = await query(
+      'SELECT * FROM attendance_sessions WHERE id = $1 LIMIT 1',
+      [req.params.id]
+    );
+    const rawSession = sessionRows[0];
+    if (!rawSession) {
       return res.status(404).json({ success: false, message: 'Session not found.' });
     }
 
-    // Get all students enrolled in this class
-    const classStudents = await StudentProfile.find({ classId: session.classId._id })
-      .populate('user', 'name email phone avatar')
-      .sort({ rollNumber: 1 });
+    const [subjectMap, classMap, studentProfRes, recRes] = await Promise.all([
+      fetchSubjectsMap([rawSession.subject_id]),
+      fetchClassesMap([rawSession.class_id]),
+      query(
+        'SELECT user_id, roll_number FROM student_profiles WHERE class_id = $1 ORDER BY roll_number ASC',
+        [rawSession.class_id]
+      ),
+      query('SELECT * FROM attendance_records WHERE session_id = $1', [rawSession.id]),
+    ]);
 
-    // Get attendance records for this session
-    const records = await AttendanceRecord.find({ session: session._id });
-    const recordsMap = {};
-    records.forEach((r) => {
-      recordsMap[r.student.toString()] = r;
-    });
+    const userMap = await fetchUsersMap(studentProfRes.rows.map((sp) => sp.user_id));
+    const session = mapAttendanceSession(rawSession, { subjectMap, classMap });
 
-    const roster = classStudents.map((sp) => {
-      const rec = recordsMap[sp.user._id.toString()];
+    const recordsMap = new Map(recRes.rows.map((r) => [r.student_id, r]));
+
+    const roster = studentProfRes.rows.map((sp) => {
+      const u = userMap.get(sp.user_id);
+      const rec = recordsMap.get(sp.user_id);
       return {
-        studentId: sp.user._id,
-        name: sp.user.name,
-        rollNumber: sp.rollNumber,
-        status: rec ? rec.status : (session.status === 'active' ? 'pending' : 'absent'),
-        method: rec ? rec.verificationMethod : null,
-        markedAt: rec ? rec.markedAt : null,
-        recordId: rec ? rec._id : null,
+        studentId: sp.user_id,
+        name: u?.name || 'Student',
+        rollNumber: sp.roll_number,
+        status: rec ? rec.status : session.status === 'active' ? 'pending' : 'absent',
+        method: rec ? rec.verification_method : null,
+        markedAt: rec ? rec.marked_at : null,
+        recordId: rec ? rec.id : null,
       };
     });
 
@@ -399,13 +443,21 @@ const getSessionAttendees = async (req, res) => {
 // @access  Admin
 const getAuditLogs = async (req, res) => {
   try {
-    const logs = await AttendanceAuditLog.find()
-      .populate('student', 'name email')
-      .populate('subject', 'name code')
-      .populate('changedBy', 'name email role')
-      .sort({ createdAt: -1 })
-      .limit(100);
+    const { rows } = await query(
+      'SELECT * FROM attendance_audit_logs ORDER BY created_at DESC LIMIT 100'
+    );
 
+    const [userMap, subjectMap] = await Promise.all([
+      fetchUsersMap([
+        ...rows.map((r) => r.student_id),
+        ...rows.map((r) => r.changed_by_id),
+      ]),
+      fetchSubjectsMap(rows.map((r) => r.subject_id)),
+    ]);
+
+    const logs = rows.map((r) =>
+      mapAuditLog(r, { studentMap: userMap, subjectMap, userMap })
+    );
     res.json({ success: true, count: logs.length, logs });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -418,20 +470,33 @@ const getAuditLogs = async (req, res) => {
 const getMyAttendanceRecords = async (req, res) => {
   try {
     const { subjectId, startDate, endDate } = req.query;
-    const query = { student: req.user._id };
+    const conditions = ['student_id = $1'];
+    const params = [req.user._id];
 
-    if (subjectId) query.subject = subjectId;
-    if (startDate || endDate) {
-      query.date = {};
-      if (startDate) query.date.$gte = new Date(startDate);
-      if (endDate) query.date.$lte = new Date(endDate);
+    if (subjectId) {
+      params.push(subjectId);
+      conditions.push(`subject_id = $${params.length}`);
+    }
+    if (startDate) {
+      params.push(new Date(startDate));
+      conditions.push(`date >= $${params.length}`);
+    }
+    if (endDate) {
+      params.push(new Date(endDate));
+      conditions.push(`date <= $${params.length}`);
     }
 
-    const records = await AttendanceRecord.find(query)
-      .populate('subject', 'name code credits')
-      .populate('session', 'lectureTopic room')
-      .sort({ date: -1 });
+    const { rows } = await query(
+      `SELECT * FROM attendance_records WHERE ${conditions.join(' AND ')} ORDER BY date DESC`,
+      params
+    );
 
+    const [subjectMap, sessionMap] = await Promise.all([
+      fetchSubjectsMap(rows.map((r) => r.subject_id)),
+      fetchSessionsMap(rows.map((r) => r.session_id)),
+    ]);
+
+    const records = rows.map((r) => mapAttendanceRecord(r, { subjectMap, sessionMap }));
     res.json({ success: true, count: records.length, records });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

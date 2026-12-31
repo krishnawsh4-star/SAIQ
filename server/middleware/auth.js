@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+const { query } = require('../config/pg');
+const { mapUser } = require('../services/pgHelpers');
 
 const protect = async (req, res, next) => {
   let token;
@@ -27,7 +28,11 @@ const protect = async (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id).select('-password');
+    const { rows } = await query(
+      'SELECT id, name, email, role, phone, avatar, is_active, last_login, created_at, updated_at FROM users WHERE id = $1 LIMIT 1',
+      [decoded.id]
+    );
+    const user = mapUser(rows[0]);
 
     if (!user || !user.isActive) {
       return res.status(401).json({
@@ -51,7 +56,7 @@ const authorize = (...roles) => {
     if (!req.user || !roles.includes(req.user.role)) {
       return res.status(403).json({
         success: false,
-        message: `Forbidden: Role '${req.user ? req.user.role : 'anonymous'}' is not authorized to access this resource.`,
+        message: `Forbidden: Role '${req.user ? req.user.role : 'unknown'}' does not have permission to perform this action.`,
       });
     }
     next();

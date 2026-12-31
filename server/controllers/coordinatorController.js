@@ -1,7 +1,11 @@
-const TeacherProfile = require('../models/TeacherProfile');
-const Timetable = require('../models/Timetable');
-const User = require('../models/User');
-const Notification = require('../models/Notification');
+const { query } = require('../config/pg');
+const {
+  mapTeacherProfile,
+  mapTimetable,
+  fetchUsersMap,
+  fetchSubjectsMap,
+  fetchClassesMap,
+} = require('../services/pgHelpers');
 const { createNotification } = require('../services/notificationService');
 
 // @desc    Get all faculty members with availability status
@@ -9,27 +13,33 @@ const { createNotification } = require('../services/notificationService');
 // @access  Coordinator, Admin, Teacher
 const getFacultyAvailability = async (req, res) => {
   try {
-    const profiles = await TeacherProfile.find()
-      .populate('user', 'name email phone avatar')
-      .populate('assignedSubjects', 'name code')
-      .populate('assignedClasses', 'name code');
+    const { rows } = await query('SELECT * FROM teacher_profiles ORDER BY faculty_id ASC');
 
-    const list = profiles.map((p) => ({
-      profileId: p._id,
-      userId: p.user?._id,
-      name: p.user?.name,
-      email: p.user?.email,
-      phone: p.user?.phone,
-      facultyId: p.facultyId,
-      department: p.department,
-      designation: p.designation,
-      availabilityStatus: p.availabilityStatus,
-      statusRemarks: p.statusRemarks,
-      officeHours: p.officeHours,
-      cabinNumber: p.cabinNumber,
-      subjects: p.assignedSubjects,
-      classes: p.assignedClasses,
-    }));
+    const [userMap, subjectMap, classMap] = await Promise.all([
+      fetchUsersMap(rows.map((p) => p.user_id)),
+      fetchSubjectsMap(rows.flatMap((p) => p.assigned_subject_ids || [])),
+      fetchClassesMap(rows.flatMap((p) => p.assigned_class_ids || [])),
+    ]);
+
+    const list = rows.map((row) => {
+      const p = mapTeacherProfile(row, { userMap, subjectMap, classMap });
+      return {
+        profileId: p._id,
+        userId: p.user?._id,
+        name: p.user?.name,
+        email: p.user?.email,
+        phone: p.user?.phone,
+        facultyId: p.facultyId,
+        department: p.department,
+        designation: p.designation,
+        availabilityStatus: p.availabilityStatus,
+        statusRemarks: p.statusRemarks,
+        officeHours: p.officeHours,
+        cabinNumber: p.cabinNumber,
+        subjects: p.assignedSubjects,
+        classes: p.assignedClasses,
+      };
+    });
 
     res.json({ success: true, count: list.length, faculty: list });
   } catch (error) {
@@ -44,19 +54,21 @@ const updateMyAvailability = async (req, res) => {
   try {
     const { status, remarks } = req.body;
 
-    let profile = await TeacherProfile.findOne({ user: req.user._id });
-    if (!profile) {
+    const { rows } = await query(
+      `UPDATE teacher_profiles
+       SET availability_status = $1, status_remarks = $2, updated_at = NOW()
+       WHERE user_id = $3
+       RETURNING *`,
+      [status, remarks || '', req.user._id]
+    );
+    if (rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Teacher profile not found.' });
     }
-
-    profile.availabilityStatus = status;
-    profile.statusRemarks = remarks || '';
-    await profile.save();
 
     res.json({
       success: true,
       message: `Your status has been updated to '${status}'.`,
-      profile,
+      profile: mapTeacherProfile(rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -69,28 +81,43 @@ const updateMyAvailability = async (req, res) => {
 const getTimetable = async (req, res) => {
   try {
     const { day, classId } = req.query;
-    const query = {};
-    if (day) query.dayOfWeek = day;
-    if (classId) query.classId = classId;
+    const conditions = [];
+    const params = [];
+    if (day) {
+      params.push(day);
+      conditions.push(`day_of_week = $${params.length}`);
+    }
+    if (classId) {
+      params.push(classId);
+      conditions.push(`class_id = $${params.length}`);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const slots = await Timetable.find(query)
-      .populate('classId', 'name code')
-      .populate('subject', 'name code')
-      .populate('teacher', 'name email')
-      .populate('substituteTeacher', 'name email')
-      .sort({ dayOfWeek: 1, timeSlot: 1 });
+    const [slotRes, leaveRes] = await Promise.all([
+      query(`SELECT * FROM timetables ${where} ORDER BY day_of_week ASC, time_slot ASC`, params),
+      query(
+        `SELECT DISTINCT user_id FROM teacher_profiles WHERE availability_status = ANY($1::text[])`,
+        [['on_leave', 'unavailable']]
+      ),
+    ]);
 
-    // Mark slots where assigned teacher is unavailable/on leave
-    const teachersOnLeave = await TeacherProfile.find({
-      availabilityStatus: { $in: ['on_leave', 'unavailable'] },
-    }).distinct('user');
+    const rows = slotRes.rows;
+    const [classMap, subjectMap, userMap] = await Promise.all([
+      fetchClassesMap(rows.map((r) => r.class_id)),
+      fetchSubjectsMap(rows.map((r) => r.subject_id)),
+      fetchUsersMap([
+        ...rows.map((r) => r.teacher_id),
+        ...rows.map((r) => r.substitute_teacher_id),
+      ]),
+    ]);
 
-    const leaveSet = new Set(teachersOnLeave.map((id) => id.toString()));
+    const leaveSet = new Set(leaveRes.rows.map((r) => r.user_id));
 
-    const enriched = slots.map((s) => {
-      const isTeacherAbsent = leaveSet.has(s.teacher?._id?.toString());
+    const enriched = rows.map((r) => {
+      const s = mapTimetable(r, { classMap, subjectMap, userMap });
+      const isTeacherAbsent = leaveSet.has(r.teacher_id);
       return {
-        ...s.toObject(),
+        ...s,
         isTeacherAbsent,
         requiresSubstitute: isTeacherAbsent && !s.isSubstituteAssigned,
       };
@@ -109,27 +136,43 @@ const assignSubstitute = async (req, res) => {
   try {
     const { slotId, substituteTeacherId, remarks } = req.body;
 
-    const slot = await Timetable.findById(slotId)
-      .populate('classId', 'name code')
-      .populate('subject', 'name code')
-      .populate('teacher', 'name email');
-
-    if (!slot) {
+    const { rows: slotRows } = await query('SELECT * FROM timetables WHERE id = $1 LIMIT 1', [
+      slotId,
+    ]);
+    if (slotRows.length === 0) {
       return res.status(404).json({ success: false, message: 'Timetable slot not found.' });
     }
 
-    const substituteUser = await User.findById(substituteTeacherId);
+    const { rows: subUserRows } = await query(
+      'SELECT id, name, email FROM users WHERE id = $1 LIMIT 1',
+      [substituteTeacherId]
+    );
+    const substituteUser = subUserRows[0];
     if (!substituteUser) {
       return res.status(404).json({ success: false, message: 'Substitute teacher not found.' });
     }
 
-    slot.isSubstituteAssigned = true;
-    slot.substituteTeacher = substituteTeacherId;
-    slot.substituteDate = new Date();
-    slot.substituteRemarks = remarks || `Substitute assigned by Academic Coordinator (${req.user.name})`;
-    await slot.save();
+    const finalRemarks = remarks || `Substitute assigned by Academic Coordinator (${req.user.name})`;
+    const { rows: updatedRows } = await query(
+      `UPDATE timetables SET
+        is_substitute_assigned = TRUE,
+        substitute_teacher_id = $1,
+        substitute_date = NOW(),
+        substitute_remarks = $2,
+        updated_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [substituteTeacherId, finalRemarks, slotId]
+    );
 
-    // Send notification to the substitute teacher
+    const row = updatedRows[0];
+    const [classMap, subjectMap, userMap] = await Promise.all([
+      fetchClassesMap([row.class_id]),
+      fetchSubjectsMap([row.subject_id]),
+      fetchUsersMap([row.teacher_id, row.substitute_teacher_id]),
+    ]);
+    const slot = mapTimetable(row, { classMap, subjectMap, userMap });
+
     await createNotification({
       recipientId: substituteTeacherId,
       senderId: req.user._id,
@@ -155,18 +198,18 @@ const assignSubstitute = async (req, res) => {
 const publishAnnouncement = async (req, res) => {
   try {
     const { title, message, targetRole } = req.body;
-
-    // Send broadcast notifications to target role or all
-    const query = { isActive: true };
+    const params = [];
+    let sql = 'SELECT id FROM users WHERE is_active = TRUE';
     if (targetRole && targetRole !== 'all') {
-      query.role = targetRole;
+      params.push(targetRole);
+      sql += ` AND role = $${params.length}`;
     }
 
-    const targetUsers = await User.find(query);
+    const { rows: targetUsers } = await query(sql, params);
 
     for (const u of targetUsers) {
       await createNotification({
-        recipientId: u._id,
+        recipientId: u.id,
         senderId: req.user._id,
         type: 'schedule_change',
         title: `Academic Notice: ${title}`,

@@ -1,4 +1,9 @@
-const Feedback = require('../models/Feedback');
+const { query } = require('../config/pg');
+const {
+  mapFeedback,
+  fetchUsersMap,
+  fetchSubjectsMap,
+} = require('../services/pgHelpers');
 
 // @desc    Submit feedback / grievance
 // @route   POST /api/feedback
@@ -11,22 +16,27 @@ const submitFeedback = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Subject and description are required.' });
     }
 
-    const ticketId = 'FB-' + Math.floor(10000 + Math.random() * 90000);
+    const ticketId = ('FB-' + Math.floor(10000 + Math.random() * 90000)).toUpperCase();
 
-    const feedback = await Feedback.create({
-      ticketId,
-      submittedBy: req.user._id,
-      category: category || 'attendance_discrepancy',
-      subject,
-      description,
-      relatedSubjectId: relatedSubjectId || null,
-      status: 'submitted',
-    });
+    const { rows } = await query(
+      `INSERT INTO feedbacks (
+        ticket_id, submitted_by_id, category, subject, description, related_subject_id, status
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'submitted')
+      RETURNING *`,
+      [
+        ticketId,
+        req.user._id,
+        category || 'attendance_discrepancy',
+        subject,
+        description,
+        relatedSubjectId || null,
+      ]
+    );
 
     res.status(201).json({
       success: true,
       message: 'Feedback submitted successfully. Ticket ID generated.',
-      feedback,
+      feedback: mapFeedback(rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -38,11 +48,17 @@ const submitFeedback = async (req, res) => {
 // @access  Student
 const getMyFeedback = async (req, res) => {
   try {
-    const tickets = await Feedback.find({ submittedBy: req.user._id })
-      .populate('relatedSubjectId', 'name code')
-      .populate('respondedBy', 'name role')
-      .sort({ createdAt: -1 });
+    const { rows } = await query(
+      'SELECT * FROM feedbacks WHERE submitted_by_id = $1 ORDER BY created_at DESC',
+      [req.user._id]
+    );
 
+    const [subjectMap, responderMap] = await Promise.all([
+      fetchSubjectsMap(rows.map((r) => r.related_subject_id)),
+      fetchUsersMap(rows.map((r) => r.responded_by_id)),
+    ]);
+
+    const tickets = rows.map((r) => mapFeedback(r, { subjectMap, responderMap }));
     res.json({ success: true, count: tickets.length, tickets });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -55,16 +71,35 @@ const getMyFeedback = async (req, res) => {
 const getAllFeedback = async (req, res) => {
   try {
     const { status, category } = req.query;
-    const query = {};
-    if (status) query.status = status;
-    if (category) query.category = category;
+    const conditions = [];
+    const params = [];
 
-    const tickets = await Feedback.find(query)
-      .populate('submittedBy', 'name email role')
-      .populate('relatedSubjectId', 'name code')
-      .populate('respondedBy', 'name role')
-      .sort({ createdAt: -1 });
+    if (status) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (category) {
+      params.push(category);
+      conditions.push(`category = $${params.length}`);
+    }
 
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const { rows } = await query(
+      `SELECT * FROM feedbacks ${where} ORDER BY created_at DESC`,
+      params
+    );
+
+    const [userMap, subjectMap] = await Promise.all([
+      fetchUsersMap([
+        ...rows.map((r) => r.submitted_by_id),
+        ...rows.map((r) => r.responded_by_id),
+      ]),
+      fetchSubjectsMap(rows.map((r) => r.related_subject_id)),
+    ]);
+
+    const tickets = rows.map((r) =>
+      mapFeedback(r, { userMap, subjectMap, responderMap: userMap })
+    );
     res.json({ success: true, count: tickets.length, tickets });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -78,21 +113,38 @@ const respondFeedback = async (req, res) => {
   try {
     const { status, officialResponse } = req.body;
 
-    const ticket = await Feedback.findById(req.params.id);
-    if (!ticket) {
+    const { rows: existingRows } = await query(
+      'SELECT * FROM feedbacks WHERE id = $1 LIMIT 1',
+      [req.params.id]
+    );
+    const current = existingRows[0];
+    if (!current) {
       return res.status(404).json({ success: false, message: 'Ticket not found.' });
     }
 
-    if (status) ticket.status = status;
-    if (officialResponse) ticket.officialResponse = officialResponse;
-    ticket.respondedBy = req.user._id;
-    ticket.respondedAt = new Date();
-    await ticket.save();
+    const { rows } = await query(
+      `UPDATE feedbacks SET
+        status = $1,
+        official_response = $2,
+        responded_by_id = $3,
+        responded_at = NOW(),
+        updated_at = NOW()
+       WHERE id = $4
+       RETURNING *`,
+      [
+        status || current.status,
+        officialResponse !== undefined && officialResponse !== ''
+          ? officialResponse
+          : current.official_response,
+        req.user._id,
+        current.id,
+      ]
+    );
 
     res.json({
       success: true,
       message: 'Feedback ticket updated successfully.',
-      ticket,
+      ticket: mapFeedback(rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

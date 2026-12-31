@@ -1,7 +1,9 @@
-const LeaveApplication = require('../models/LeaveApplication');
-const AttendanceRecord = require('../models/AttendanceRecord');
-const StudentProfile = require('../models/StudentProfile');
-const SystemSettings = require('../models/SystemSettings');
+const { query } = require('../config/pg');
+const {
+  mapLeaveApplication,
+  fetchUsersMap,
+  fetchClassesMap,
+} = require('../services/pgHelpers');
 const { createNotification } = require('../services/notificationService');
 
 // @desc    Submit leave application
@@ -12,24 +14,33 @@ const applyLeave = async (req, res) => {
     const { startDate, endDate, totalDays, reasonCategory, reasonDetails, documentUrl } = req.body;
 
     if (!startDate || !endDate || !reasonDetails) {
-      return res.status(400).json({ success: false, message: 'Start date, end date, and reason details are required.' });
+      return res.status(400).json({
+        success: false,
+        message: 'Start date, end date, and reason details are required.',
+      });
     }
 
-    const application = await LeaveApplication.create({
-      student: req.user._id,
-      startDate: new Date(startDate),
-      endDate: new Date(endDate),
-      totalDays: Number(totalDays) || 1,
-      reasonCategory: reasonCategory || 'medical',
-      reasonDetails,
-      documentUrl: documentUrl || '',
-      status: 'pending',
-    });
+    const { rows } = await query(
+      `INSERT INTO leave_applications (
+        student_id, start_date, end_date, total_days, reason_category,
+        reason_details, document_url, status
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending')
+      RETURNING *`,
+      [
+        req.user._id,
+        new Date(startDate),
+        new Date(endDate),
+        Math.max(1, Number(totalDays) || 1),
+        reasonCategory || 'medical',
+        reasonDetails,
+        documentUrl || '',
+      ]
+    );
 
     res.status(201).json({
       success: true,
       message: 'Leave application submitted successfully for faculty review.',
-      application,
+      application: mapLeaveApplication(rows[0]),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -41,9 +52,13 @@ const applyLeave = async (req, res) => {
 // @access  Student
 const getMyLeaves = async (req, res) => {
   try {
-    const leaves = await LeaveApplication.find({ student: req.user._id })
-      .populate('reviewedBy', 'name designation')
-      .sort({ createdAt: -1 });
+    const { rows } = await query(
+      'SELECT * FROM leave_applications WHERE student_id = $1 ORDER BY created_at DESC',
+      [req.user._id]
+    );
+
+    const reviewerMap = await fetchUsersMap(rows.map((r) => r.reviewed_by_id));
+    const leaves = rows.map((r) => mapLeaveApplication(r, { reviewerMap }));
 
     res.json({ success: true, count: leaves.length, leaves });
   } catch (error) {
@@ -57,25 +72,37 @@ const getMyLeaves = async (req, res) => {
 const getAllLeaves = async (req, res) => {
   try {
     const { status } = req.query;
-    const query = {};
-    if (status) query.status = status;
+    const params = [];
+    let sql = 'SELECT * FROM leave_applications';
+    if (status) {
+      params.push(status);
+      sql += ' WHERE status = $1';
+    }
+    sql += ' ORDER BY created_at DESC';
 
-    const leaves = await LeaveApplication.find(query)
-      .populate('student', 'name email avatar phone')
-      .populate('reviewedBy', 'name designation')
-      .sort({ createdAt: -1 });
+    const { rows } = await query(sql, params);
+    const studentIds = [...new Set(rows.map((r) => r.student_id).filter(Boolean))];
+    const [usersMap, profRes] = await Promise.all([
+      fetchUsersMap([...studentIds, ...rows.map((r) => r.reviewed_by_id)]),
+      studentIds.length
+        ? query(
+            'SELECT user_id, roll_number, class_id FROM student_profiles WHERE user_id = ANY($1::text[])',
+            [studentIds]
+          )
+        : Promise.resolve({ rows: [] }),
+    ]);
+    const classMap = await fetchClassesMap(profRes.rows.map((p) => p.class_id));
+    const profMap = new Map(profRes.rows.map((p) => [p.user_id, p]));
 
-    // Also attach student roll numbers and class
-    const enhanced = await Promise.all(
-      leaves.map(async (l) => {
-        const prof = await StudentProfile.findOne({ user: l.student?._id }).populate('classId', 'name code');
-        return {
-          ...l.toObject(),
-          studentRollNumber: prof?.rollNumber || 'N/A',
-          studentClass: prof?.classId?.code || 'N/A',
-        };
-      })
-    );
+    const enhanced = rows.map((r) => {
+      const mapped = mapLeaveApplication(r, { studentMap: usersMap, reviewerMap: usersMap });
+      const prof = profMap.get(r.student_id);
+      return {
+        ...mapped,
+        studentRollNumber: prof?.roll_number || 'N/A',
+        studentClass: (prof && classMap.get(prof.class_id)?.code) || 'N/A',
+      };
+    });
 
     res.json({ success: true, count: enhanced.length, leaves: enhanced });
   } catch (error) {
@@ -83,7 +110,7 @@ const getAllLeaves = async (req, res) => {
   }
 };
 
-// @desc    Review/Approve/Reject leave application (Correction #5)
+// @desc    Review/Approve/Reject leave application
 // @route   PUT /api/leaves/:id/review
 // @access  Teacher, Admin
 const reviewLeave = async (req, res) => {
@@ -94,38 +121,46 @@ const reviewLeave = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Status must be approved or rejected.' });
     }
 
-    const application = await LeaveApplication.findById(req.params.id).populate('student', 'name email');
-    if (!application) {
+    const { rows: existingRows } = await query(
+      'SELECT * FROM leave_applications WHERE id = $1 LIMIT 1',
+      [req.params.id]
+    );
+    const current = existingRows[0];
+    if (!current) {
       return res.status(404).json({ success: false, message: 'Leave application not found.' });
     }
 
-    application.status = status;
-    application.reviewRemarks = reviewRemarks || '';
-    application.reviewedBy = req.user._id;
-    application.reviewedAt = new Date();
-    await application.save();
+    const { rows } = await query(
+      `UPDATE leave_applications SET
+        status = $1,
+        review_remarks = $2,
+        reviewed_by_id = $3,
+        reviewed_at = NOW(),
+        updated_at = NOW()
+       WHERE id = $4
+       RETURNING *`,
+      [status, reviewRemarks || '', req.user._id, current.id]
+    );
 
-    // If approved, update existing attendance records within this date range to 'excused_leave'
-    // Notice: As per Correction #5, approved leave does NOT automatically become 'present'.
+    const studentMap = await fetchUsersMap([current.student_id]);
+    const application = mapLeaveApplication(rows[0], { studentMap });
+
+    // Approved leave does NOT automatically become 'present'.
     if (status === 'approved') {
-      await AttendanceRecord.updateMany(
-        {
-          student: application.student._id,
-          date: { $gte: application.startDate, $lte: application.endDate },
-          status: 'absent',
-        },
-        {
-          $set: {
-            status: 'excused_leave',
-            remarks: `Excused Leave approved by ${req.user.name}: ${reviewRemarks || 'Official Leave Application'}`,
-          },
-        }
+      const remark = `Excused Leave approved by ${req.user.name}: ${reviewRemarks || 'Official Leave Application'}`;
+      await query(
+        `UPDATE attendance_records
+         SET status = 'excused_leave', remarks = $1, updated_at = NOW()
+         WHERE student_id = $2
+           AND date >= $3
+           AND date <= $4
+           AND status = 'absent'`,
+        [remark, current.student_id, current.start_date, current.end_date]
       );
     }
 
-    // Send notification to student
     await createNotification({
-      recipientId: application.student._id,
+      recipientId: current.student_id,
       senderId: req.user._id,
       type: 'leave_update',
       title: `Leave Application ${status === 'approved' ? 'Approved' : 'Declined'}`,

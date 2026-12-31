@@ -1,24 +1,24 @@
+const { query } = require('../config/pg');
+const { mapClass, fetchUsersMap } = require('../services/pgHelpers');
 const {
   getStudentAttendanceIntelligence,
   simulateWhatIfScenario,
   getAbsenceRecoveryKit,
   getSystemSettings,
 } = require('../services/intelligenceService');
-const AttendanceRecord = require('../models/AttendanceRecord');
-const StudentProfile = require('../models/StudentProfile');
-const Class = require('../models/Class');
-const Subject = require('../models/Subject');
 
-// @desc    Get detailed student attendance intelligence (student or linked parent or teacher)
+// @desc    Get detailed student attendance intelligence
 // @route   GET /api/analytics/student/:studentId
 // @access  Authenticated
 const getStudentAnalytics = async (req, res) => {
   try {
     const studentId = req.params.studentId || req.user._id;
 
-    // Security check: If student role, they can only view their own analytics
     if (req.user.role === 'student' && studentId.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ success: false, message: 'Forbidden: Access to another student data denied.' });
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Access to another student data denied.',
+      });
     }
 
     const intelligence = await getStudentAttendanceIntelligence(studentId);
@@ -54,15 +54,14 @@ const simulateWhatIf = async (req, res) => {
 // @access  Student
 const getAbsenceRecovery = async (req, res) => {
   try {
-    const studentId = req.user._id;
-    const recoveryItems = await getAbsenceRecoveryKit(studentId);
+    const recoveryItems = await getAbsenceRecoveryKit(req.user._id);
     res.json({ success: true, count: recoveryItems.length, recoveryItems });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// @desc    Get Class-Level Attendance Analytics (Teacher / Admin / Coordinator)
+// @desc    Get Class-Level Attendance Analytics
 // @route   GET /api/analytics/class/:classId
 // @access  Teacher, Admin, Coordinator
 const getClassAnalytics = async (req, res) => {
@@ -71,51 +70,61 @@ const getClassAnalytics = async (req, res) => {
     const settings = await getSystemSettings();
     const minThreshold = settings.attendanceThresholds?.minimumRequired || 75;
 
-    const classDoc = await Class.findById(classId);
-    if (!classDoc) {
+    const { rows: classRows } = await query('SELECT * FROM classes WHERE id = $1 LIMIT 1', [
+      classId,
+    ]);
+    if (classRows.length === 0) {
       return res.status(404).json({ success: false, message: 'Class not found.' });
     }
+    const classDoc = mapClass(classRows[0]);
 
-    const students = await StudentProfile.find({ classId }).populate('user', 'name email avatar phone');
-    const subjects = await Subject.find({ classId });
-
-    // Aggregate attendance per student
-    const studentSummaries = await Promise.all(
-      students.map(async (sp) => {
-        const records = await AttendanceRecord.find({
-          student: sp.user._id,
-          classId,
-        });
-
-        const total = records.length;
-        const present = records.filter((r) => r.status === 'present' || r.status === 'late').length;
-        const absent = records.filter((r) => r.status === 'absent').length;
-        const percentage = total > 0 ? parseFloat(((present / total) * 100).toFixed(1)) : 100.0;
-
-        return {
-          studentId: sp.user._id,
-          name: sp.user.name,
-          email: sp.user.email,
-          rollNumber: sp.rollNumber,
-          total,
-          present,
-          absent,
-          percentage,
-          isShortage: percentage < minThreshold,
-        };
-      })
+    const { rows: studentRows } = await query(
+      'SELECT user_id, roll_number FROM student_profiles WHERE class_id = $1 ORDER BY roll_number ASC',
+      [classId]
     );
+    const userMap = await fetchUsersMap(studentRows.map((s) => s.user_id));
 
-    // Shortage distribution
+    const { rows: aggRows } = await query(
+      `SELECT
+        student_id,
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE status IN ('present', 'late'))::int AS present,
+        COUNT(*) FILTER (WHERE status = 'absent')::int AS absent
+       FROM attendance_records
+       WHERE class_id = $1
+       GROUP BY student_id`,
+      [classId]
+    );
+    const aggMap = new Map(aggRows.map((r) => [r.student_id, r]));
+
+    const studentSummaries = studentRows.map((sp) => {
+      const user = userMap.get(sp.user_id);
+      const stats = aggMap.get(sp.user_id) || { total: 0, present: 0, absent: 0 };
+      const percentage =
+        stats.total > 0 ? parseFloat(((stats.present / stats.total) * 100).toFixed(1)) : 100.0;
+
+      return {
+        studentId: sp.user_id,
+        name: user?.name || 'Student',
+        email: user?.email || '',
+        rollNumber: sp.roll_number,
+        total: stats.total,
+        present: stats.present,
+        absent: stats.absent,
+        percentage,
+        isShortage: percentage < minThreshold,
+      };
+    });
+
     const critical = studentSummaries.filter((s) => s.percentage < 55).length;
     const warning = studentSummaries.filter((s) => s.percentage >= 55 && s.percentage < minThreshold).length;
     const safe = studentSummaries.filter((s) => s.percentage >= minThreshold && s.percentage < 85).length;
     const exemplary = studentSummaries.filter((s) => s.percentage >= 85).length;
 
-    // Class average
     const totalConducted = studentSummaries.reduce((a, b) => a + b.total, 0);
     const totalPresent = studentSummaries.reduce((a, b) => a + b.present, 0);
-    const classAverage = totalConducted > 0 ? parseFloat(((totalPresent / totalConducted) * 100).toFixed(1)) : 0;
+    const classAverage =
+      totalConducted > 0 ? parseFloat(((totalPresent / totalConducted) * 100).toFixed(1)) : 0;
 
     res.json({
       success: true,
@@ -128,7 +137,7 @@ const getClassAnalytics = async (req, res) => {
       },
       classAverage,
       minThreshold,
-      totalStudents: students.length,
+      totalStudents: studentRows.length,
       shortageCount: critical + warning,
       distribution: [
         { label: 'Critical (<55%)', count: critical, color: '#9C382C' },
@@ -151,19 +160,27 @@ const getInstitutionalAnalytics = async (req, res) => {
     const settings = await getSystemSettings();
     const minThreshold = settings.attendanceThresholds?.minimumRequired || 75;
 
-    const totalStudents = await StudentProfile.countDocuments();
-    const totalClasses = await Class.countDocuments();
-    const totalSubjects = await Subject.countDocuments();
-    const totalRecords = await AttendanceRecord.countDocuments();
-    const presentRecords = await AttendanceRecord.countDocuments({
-      status: { $in: ['present', 'late'] },
-    });
+    const [stRes, clRes, subRes, recRes] = await Promise.all([
+      query('SELECT COUNT(*)::int AS cnt FROM student_profiles'),
+      query('SELECT COUNT(*)::int AS cnt FROM classes'),
+      query('SELECT COUNT(*)::int AS cnt FROM subjects'),
+      query(
+        `SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE status IN ('present', 'late'))::int AS present
+         FROM attendance_records`
+      ),
+    ]);
 
-    const institutionalPercentage = totalRecords > 0
-      ? parseFloat(((presentRecords / totalRecords) * 100).toFixed(1))
-      : 82.4;
+    const totalStudents = stRes.rows[0]?.cnt || 0;
+    const totalClasses = clRes.rows[0]?.cnt || 0;
+    const totalSubjects = subRes.rows[0]?.cnt || 0;
+    const totalRecords = recRes.rows[0]?.total || 0;
+    const presentRecords = recRes.rows[0]?.present || 0;
 
-    // Monthly attendance trends across institution
+    const institutionalPercentage =
+      totalRecords > 0 ? parseFloat(((presentRecords / totalRecords) * 100).toFixed(1)) : 82.4;
+
     const trends = [
       { month: 'Jun', attendance: 86.2, target: minThreshold },
       { month: 'Jul', attendance: 84.8, target: minThreshold },

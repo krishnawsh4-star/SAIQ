@@ -4,18 +4,22 @@ const http = require('http');
 const path = require('path');
 const cors = require('cors');
 const { Server } = require('socket.io');
-const connectDB = require('./config/db');
+const { connectPG, query } = require('./config/pg');
 
 const fs = require('fs');
 
-// Ensure required authentication secret is configured
+// Ensure required environment variables are configured
 if (!process.env.JWT_SECRET) {
   console.error('[Config Error]: JWT_SECRET is missing. Copy server/.env.example to server/.env and set JWT_SECRET.');
   process.exit(1);
 }
+if (!process.env.DATABASE_URL) {
+  console.error('[Config Error]: DATABASE_URL is missing. Copy server/.env.example to server/.env and set DATABASE_URL.');
+  process.exit(1);
+}
 
-// Connect to MongoDB
-connectDB();
+// Connect to Supabase PostgreSQL
+connectPG();
 
 const app = express();
 const server = http.createServer(app);
@@ -67,13 +71,25 @@ app.use('/api/coordinator', require('./routes/coordinatorRoutes'));
 app.use('/api/users', require('./routes/userRoutes'));
 
 // Health check endpoint
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'healthy',
-    platform: 'SAIQ — Smart Attendance IQ',
-    version: '1.0.0',
-    timestamp: new Date().toISOString(),
-  });
+app.get('/api/health', async (req, res) => {
+  try {
+    await query('SELECT 1');
+    res.json({
+      status: 'healthy',
+      database: 'connected',
+      platform: 'SAIQ — Smart Attendance IQ',
+      version: '1.0.0',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(503).json({
+      status: 'unhealthy',
+      database: 'disconnected',
+      platform: 'SAIQ — Smart Attendance IQ',
+      version: '1.0.0',
+      timestamp: new Date().toISOString(),
+    });
+  }
 });
 
 // Serve static client build if it exists

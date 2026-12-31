@@ -1,35 +1,49 @@
-const AttendanceRecord = require('../models/AttendanceRecord');
-const SystemSettings = require('../models/SystemSettings');
-const Subject = require('../models/Subject');
-const Resource = require('../models/Resource');
+const { query } = require('../config/pg');
+const {
+  mapAttendanceRecord,
+  mapSystemSettings,
+  fetchSubjectsMap,
+  fetchSessionsMap,
+  fetchUsersMap,
+  mapResource,
+} = require('./pgHelpers');
 
 /**
  * Fetch or generate system settings with fallbacks
  */
 const getSystemSettings = async () => {
-  let settings = await SystemSettings.findOne();
-  if (!settings) {
-    settings = await SystemSettings.create({
-      attendanceThresholds: {
-        minimumRequired: 75,
-        warningLevel: 65,
-        criticalLevel: 55,
-        distinctionLevel: 85,
-      },
-      leavePolicy: {
-        approvedLeaveTreatment: 'excused_neutral',
-      },
-    });
+  const { rows } = await query('SELECT * FROM system_settings LIMIT 1');
+  if (rows.length > 0) {
+    return mapSystemSettings(rows[0]);
   }
-  return settings;
+
+  const defaultThresholds = {
+    minimumRequired: 75,
+    warningLevel: 65,
+    criticalLevel: 55,
+    distinctionLevel: 85,
+  };
+  const defaultLeavePolicy = {
+    approvedLeaveTreatment: 'excused_neutral',
+    requireDoctorNoteAboveDays: 2,
+    maxAllowedLeavesPerSemester: 12,
+  };
+
+  const { rows: inserted } = await query(
+    `INSERT INTO system_settings (attendance_thresholds, leave_policy)
+     VALUES ($1::jsonb, $2::jsonb)
+     RETURNING *`,
+    [JSON.stringify(defaultThresholds), JSON.stringify(defaultLeavePolicy)]
+  );
+  return mapSystemSettings(inserted[0]);
 };
 
 /**
- * Calculate attendance metrics respecting institutional leave policy (Correction #5)
+ * Calculate attendance metrics respecting institutional leave policy
  */
 const calculateStudentSubjectMetrics = (records, settings, subjectObj) => {
   const treatment = settings.leavePolicy?.approvedLeaveTreatment || 'excused_neutral';
-  
+
   let totalConducted = records.length;
   let presentCount = 0;
   let absentCount = 0;
@@ -41,7 +55,7 @@ const calculateStudentSubjectMetrics = (records, settings, subjectObj) => {
       presentCount++;
     } else if (r.status === 'late') {
       lateCount++;
-      presentCount++; // Typically late counts as attended
+      presentCount++;
     } else if (r.status === 'absent') {
       absentCount++;
     } else if (r.status === 'excused_leave') {
@@ -49,42 +63,30 @@ const calculateStudentSubjectMetrics = (records, settings, subjectObj) => {
       if (treatment === 'excused_counted') {
         presentCount++;
       } else if (treatment === 'excused_exempt') {
-        // Excluded from total conducted
         totalConducted--;
       }
-      // if 'excused_neutral', it remains in totalConducted but doesn't increment presentCount
     }
   });
 
-  const percentage = totalConducted > 0 
-    ? parseFloat(((presentCount / totalConducted) * 100).toFixed(1)) 
-    : 100.0;
+  const percentage =
+    totalConducted > 0 ? parseFloat(((presentCount / totalConducted) * 100).toFixed(1)) : 100.0;
 
   const minThreshold = settings.attendanceThresholds?.minimumRequired || 75;
-  const warningThreshold = settings.attendanceThresholds?.warningLevel || 65;
   const criticalThreshold = settings.attendanceThresholds?.criticalLevel || 55;
   const distinctionThreshold = settings.attendanceThresholds?.distinctionLevel || 85;
 
-  // Exact formulas for recovery and safe skips
-  // threshold T as decimal (e.g. 0.75)
   const T = minThreshold / 100;
   let classesNeededToRecover = 0;
   let safeSkipsRemaining = 0;
 
   if (percentage < minThreshold) {
-    // How many consecutive classes must be attended to bring (present + x)/(total + x) >= T
-    // present + x >= T*total + T*x  =>  x*(1 - T) >= T*total - present
-    // x = ceil((T*total - present) / (1 - T))
     const needed = (T * totalConducted - presentCount) / (1 - T);
     classesNeededToRecover = Math.max(0, Math.ceil(needed));
   } else {
-    // How many classes can be missed: (present) / (total + y) >= T  =>  present >= T*total + T*y
-    // y = floor((present - T*total) / T)
     const allowed = (presentCount - T * totalConducted) / T;
     safeSkipsRemaining = Math.max(0, Math.floor(allowed));
   }
 
-  // Determine Risk Category based on configurable settings
   let riskStatus = 'safe';
   let riskLabel = 'Satisfactory';
   let riskColor = '#496653';
@@ -107,7 +109,6 @@ const calculateStudentSubjectMetrics = (records, settings, subjectObj) => {
     riskColor = '#8B967A';
   }
 
-  // Recent 5-session trend
   const sortedRecent = [...records]
     .sort((a, b) => new Date(a.date) - new Date(b.date))
     .slice(-5)
@@ -142,14 +143,17 @@ const calculateStudentSubjectMetrics = (records, settings, subjectObj) => {
  */
 const getStudentAttendanceIntelligence = async (studentId) => {
   const settings = await getSystemSettings();
-  const records = await AttendanceRecord.find({ student: studentId })
-    .populate('subject', 'name code credits')
-    .sort({ date: -1 });
+  const { rows } = await query(
+    'SELECT * FROM attendance_records WHERE student_id = $1 ORDER BY date DESC',
+    [studentId]
+  );
 
-  // Group by subject
+  const subjectMap = await fetchSubjectsMap(rows.map((r) => r.subject_id));
+  const records = rows.map((r) => mapAttendanceRecord(r, { subjectMap }));
+
   const recordsBySubject = {};
   records.forEach((rec) => {
-    if (!rec.subject) return;
+    if (!rec.subject || !rec.subject._id) return;
     const sId = rec.subject._id.toString();
     if (!recordsBySubject[sId]) {
       recordsBySubject[sId] = {
@@ -160,19 +164,19 @@ const getStudentAttendanceIntelligence = async (studentId) => {
     recordsBySubject[sId].records.push(rec);
   });
 
-  const subjectBreakdown = Object.values(recordsBySubject).map((group) => {
-    return calculateStudentSubjectMetrics(group.records, settings, group.subject);
-  });
+  const subjectBreakdown = Object.values(recordsBySubject).map((group) =>
+    calculateStudentSubjectMetrics(group.records, settings, group.subject)
+  );
 
-  // Calculate overall metrics
-  const totalConductedInstituion = subjectBreakdown.reduce((acc, s) => acc + s.totalConducted, 0);
+  const totalConductedInstitution = subjectBreakdown.reduce((acc, s) => acc + s.totalConducted, 0);
   const totalPresentInstitution = subjectBreakdown.reduce((acc, s) => acc + s.presentCount, 0);
   const totalAbsentInstitution = subjectBreakdown.reduce((acc, s) => acc + s.absentCount, 0);
   const totalLeavesInstitution = subjectBreakdown.reduce((acc, s) => acc + s.excusedLeaveCount, 0);
 
-  const overallPercentage = totalConductedInstituion > 0
-    ? parseFloat(((totalPresentInstitution / totalConductedInstituion) * 100).toFixed(1))
-    : 100.0;
+  const overallPercentage =
+    totalConductedInstitution > 0
+      ? parseFloat(((totalPresentInstitution / totalConductedInstitution) * 100).toFixed(1))
+      : 100.0;
 
   const minThreshold = settings.attendanceThresholds?.minimumRequired || 75;
   const isBelowThreshold = overallPercentage < minThreshold;
@@ -180,7 +184,7 @@ const getStudentAttendanceIntelligence = async (studentId) => {
 
   return {
     overallPercentage,
-    totalConducted: totalConductedInstituion,
+    totalConducted: totalConductedInstitution,
     totalPresent: totalPresentInstitution,
     totalAbsent: totalAbsentInstitution,
     totalLeaves: totalLeavesInstitution,
@@ -199,16 +203,18 @@ const getStudentAttendanceIntelligence = async (studentId) => {
 
 /**
  * Dynamic "What-If" Attendance Calculator
- * Calculates future projection based on student's actual subject stats
  */
 const simulateWhatIfScenario = async (studentId, subjectId, attendNextN = 0, missNextM = 0) => {
   const settings = await getSystemSettings();
-  const query = { student: studentId };
+  const params = [studentId];
+  let sql = 'SELECT status FROM attendance_records WHERE student_id = $1';
+
   if (subjectId && subjectId !== 'overall') {
-    query.subject = subjectId;
+    params.push(subjectId);
+    sql += ` AND subject_id = $${params.length}`;
   }
 
-  const records = await AttendanceRecord.find(query);
+  const { rows: records } = await query(sql, params);
   const treatment = settings.leavePolicy?.approvedLeaveTreatment || 'excused_neutral';
 
   let totalConducted = records.length;
@@ -224,16 +230,13 @@ const simulateWhatIfScenario = async (studentId, subjectId, attendNextN = 0, mis
     }
   });
 
-  const currentPercentage = totalConducted > 0 
-    ? parseFloat(((presentCount / totalConducted) * 100).toFixed(1)) 
-    : 100.0;
+  const currentPercentage =
+    totalConducted > 0 ? parseFloat(((presentCount / totalConducted) * 100).toFixed(1)) : 100.0;
 
-  // Simulation: Add attendNextN and missNextM
   const simTotal = totalConducted + Number(attendNextN) + Number(missNextM);
   const simPresent = presentCount + Number(attendNextN);
-  const simulatedPercentage = simTotal > 0 
-    ? parseFloat(((simPresent / simTotal) * 100).toFixed(1)) 
-    : 100.0;
+  const simulatedPercentage =
+    simTotal > 0 ? parseFloat(((simPresent / simTotal) * 100).toFixed(1)) : 100.0;
 
   const minThreshold = settings.attendanceThresholds?.minimumRequired || 75;
 
@@ -257,49 +260,65 @@ const simulateWhatIfScenario = async (studentId, subjectId, attendNextN = 0, mis
 };
 
 /**
- * Absence Recovery Engine:
- * Finds missed lectures for a student and associates study resources uploaded around that class date
+ * Absence Recovery Engine
  */
 const getAbsenceRecoveryKit = async (studentId) => {
-  const missedRecords = await AttendanceRecord.find({
-    student: studentId,
-    status: { $in: ['absent', 'excused_leave'] },
-  })
-    .populate('subject', 'name code')
-    .populate('session', 'lectureTopic room date')
-    .sort({ date: -1 })
-    .limit(20);
-
-  const recoveryItems = await Promise.all(
-    missedRecords.map(async (rec) => {
-      // Find resources uploaded for this subject
-      const resources = await Resource.find({
-        subject: rec.subject?._id,
-      })
-        .populate('uploadedBy', 'name')
-        .limit(3);
-
-      return {
-        recordId: rec._id,
-        date: rec.date,
-        subject: rec.subject ? rec.subject.name : 'Unknown Subject',
-        subjectCode: rec.subject ? rec.subject.code : '',
-        topic: rec.session?.lectureTopic || 'Lecture Session',
-        status: rec.status,
-        resources: resources.map((res) => ({
-          id: res._id,
-          title: res.title,
-          description: res.description,
-          fileUrl: res.fileUrl,
-          fileType: res.fileType,
-          fileSize: res.fileSize,
-          author: res.uploadedBy?.name || 'Faculty',
-        })),
-      };
-    })
+  const { rows: missedRows } = await query(
+    `SELECT * FROM attendance_records
+     WHERE student_id = $1 AND status = ANY($2::text[])
+     ORDER BY date DESC
+     LIMIT 20`,
+    [studentId, ['absent', 'excused_leave']]
   );
 
-  return recoveryItems;
+  const [subjectMap, sessionMap] = await Promise.all([
+    fetchSubjectsMap(missedRows.map((r) => r.subject_id)),
+    fetchSessionsMap(missedRows.map((r) => r.session_id)),
+  ]);
+
+  const missedRecords = missedRows.map((r) =>
+    mapAttendanceRecord(r, { subjectMap, sessionMap })
+  );
+
+  const subjectIds = [...new Set(missedRows.map((r) => r.subject_id).filter(Boolean))];
+  let resourcesBySubject = new Map();
+
+  if (subjectIds.length > 0) {
+    const { rows: resRows } = await query(
+      `SELECT * FROM resources WHERE subject_id = ANY($1::text[]) ORDER BY class_session_date DESC`,
+      [subjectIds]
+    );
+    const uploaderMap = await fetchUsersMap(resRows.map((r) => r.uploaded_by_id));
+    for (const raw of resRows) {
+      const mapped = mapResource(raw, { userMap: uploaderMap });
+      if (!resourcesBySubject.has(raw.subject_id)) {
+        resourcesBySubject.set(raw.subject_id, []);
+      }
+      const list = resourcesBySubject.get(raw.subject_id);
+      if (list.length < 3) list.push(mapped);
+    }
+  }
+
+  return missedRecords.map((rec) => {
+    const resources = rec.subject?._id ? resourcesBySubject.get(rec.subject._id) || [] : [];
+    return {
+      recordId: rec._id,
+      date: rec.date,
+      subject: rec.subject ? rec.subject.name : 'Unknown Subject',
+      subjectCode: rec.subject ? rec.subject.code : '',
+      topic: rec.session?.lectureTopic || 'Lecture Session',
+      status: rec.status,
+      resources: resources.map((res) => ({
+        id: res._id,
+        title: res.title,
+        description: res.description,
+        fileUrl: res.fileUrl,
+        fileType: res.fileType,
+        fileSize: res.fileSize,
+        author: res.uploadedBy?.name || 'Faculty',
+      })),
+    };
+  });
 };
 
 module.exports = {
