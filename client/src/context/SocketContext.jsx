@@ -8,7 +8,7 @@ export const SocketProvider = ({ children }) => {
 
   useEffect(() => {
     // In production or development with Vite proxy, connects to same origin
-    const newSocket = io({
+    const newSocket = io(import.meta.env.VITE_API_URL || window.location.origin, {
       autoConnect: true,
       reconnectionAttempts: 5,
     });
