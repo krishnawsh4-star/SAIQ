@@ -169,3 +169,7 @@ SAIQ/
 │   └── server.js         # Express + Socket.IO entry point
 └── package.json     # Root workspace orchestration scripts
 ```
+# SAIQ – AI Powered Platform
+
+ **Live Demo:** [Open SAIQ](https://saiq-platform.netlify.app/)
+
